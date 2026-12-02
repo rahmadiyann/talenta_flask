@@ -18,7 +18,7 @@ from src.api.talenta import (
     get_tomorrow_shift,
 )
 from src.core import auth, accounts
-from src.core.logger import get_logger
+from src.core.logger import setup_logger
 from src.core.telegram import send_telegram_message
 from src.config import config_local
 
@@ -36,7 +36,10 @@ except ImportError:  # pragma: no cover - fallback for Python < 3.9
         def ZoneInfo(tz_name):
             return timezone(timedelta(hours=7))
 
-logger = get_logger('talenta_jobs')
+# setup_logger (not get_logger) so the job's INFO lines — "Executing clockin",
+# "Clock in successful", etc. — actually reach stdout / docker logs. With
+# get_logger the logger had no handler, so those lines were silently dropped.
+logger = setup_logger('talenta_jobs')
 
 TIMEZONE = ZoneInfo(config_local.TIMEZONE)
 
