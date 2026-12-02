@@ -265,7 +265,7 @@ def _run_clock_inner(account, action, trigger, force, is_out, label, verb, done)
             if '401' in error_str and attempt < MAX_RETRIES - 1:
                 logger.warning(f"⚠️  [{label}] 401 Unauthorized - refreshing cookies...")
                 try:
-                    current_cookies = auth.get_cookies_for_account(account)
+                    current_cookies = auth.get_cookies_for_account(account, force_refresh=True)
                     attempt += 1
                     continue
                 except Exception as auth_error:
