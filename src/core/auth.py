@@ -3,18 +3,52 @@ Authentication helper functions for Talenta API
 """
 
 import re
+import time
+import threading
 from typing import Optional, Dict
 
+# Per-account cookie-login cache. Each clock job (and its retries) used to log in
+# fresh, so two accounts firing at the same minute plus retries hammered Mekari's
+# login endpoint and got rate-limited ("Login failed: 200 OK"). Caching the
+# session cookie per account for a few minutes cuts that login volume sharply.
+# Keyed by EMAIL (unique per account) so one account's session is never reused
+# for another.
+_cookie_lock = threading.Lock()
+_COOKIE_CACHE: Dict[str, Dict] = {}   # email -> {'cookies': str, 'exp': float}
+_COOKIE_TTL = 480                      # 8 minutes
 
-def get_cookies_for_account(account: Dict) -> str:
+
+def invalidate_cookies(email: str) -> None:
+    """Drop a cached cookie session (e.g. after a 401) so the next call re-logs in."""
+    with _cookie_lock:
+        _COOKIE_CACHE.pop(email, None)
+
+
+def _normalize_cookie(raw: Optional[str]) -> str:
+    """
+    Accept a cookie string as stored. If the user pasted only the PHPSESSID value
+    from the browser (no ``name=``), add the cookie name so it forms a valid
+    Cookie header.
+    """
+    raw = (raw or '').strip()
+    if not raw:
+        return ''
+    if '=' not in raw:
+        return 'PHPSESSID=' + raw
+    return raw
+
+
+def get_cookies_for_account(account: Dict, force_refresh: bool = False) -> str:
     """
     Get authentication cookies for a specific account.
 
-    Prefers automatic email/password authentication and falls back to a manual
-    cookie stored on the account.
+    Prefers automatic email/password authentication (cached per account for a few
+    minutes to avoid re-logging-in on every clock attempt) and falls back to a
+    manual cookie stored on the account.
 
     Args:
         account: Account dict with email/password and/or cookies.
+        force_refresh: skip the cache and perform a fresh login (used after a 401).
 
     Returns:
         Cookie string.
@@ -29,25 +63,43 @@ def get_cookies_for_account(account: Dict) -> str:
 
     email = account.get('email') or ''
     password = account.get('password') or ''
-    manual_cookies = account.get('cookies') or ''
+    manual_cookies = _normalize_cookie(account.get('cookies'))
+    label = account.get('label')
+
+    # A manual browser cookie is preferred for the clock path: it skips Mekari's
+    # login, which gets rate-limited after repeated automated attempts. On a
+    # force_refresh (triggered by a 401) the cookie is stale, so fall through to
+    # a fresh email/password login instead.
+    if manual_cookies and not force_refresh:
+        logger.info(f"🍪 Using manual cookie for '{label}' (bypasses login)")
+        return manual_cookies
 
     if email and password:
-        logger.info(f"🔐 Authenticating account '{account.get('label')}' with email/password...")
+        if not force_refresh:
+            with _cookie_lock:
+                entry = _COOKIE_CACHE.get(email)
+                if entry and entry['exp'] > time.time():
+                    return entry['cookies']
+
+        logger.info(f"🔐 Authenticating account '{label}' with email/password...")
         try:
-            return talenta.fetch_cookies(email, password)
+            cookies = talenta.fetch_cookies(email, password)
+            with _cookie_lock:
+                _COOKIE_CACHE[email] = {'cookies': cookies, 'exp': time.time() + _COOKIE_TTL}
+            return cookies
         except Exception as error:
             logger.warning(f'⚠️  Automatic authentication failed: {error}')
             if manual_cookies:
-                logger.info('🔄 Falling back to manual cookies...')
+                logger.info('🔄 Falling back to manual cookie...')
                 return manual_cookies
             raise
 
     if manual_cookies:
-        logger.info(f"🍪 Using manual cookie authentication for '{account.get('label')}'")
+        logger.info(f"🍪 Using manual cookie authentication for '{label}'")
         return manual_cookies
 
     raise Exception(
-        f"Account '{account.get('label')}' has no usable credentials. "
+        f"Account '{label}' has no usable credentials. "
         "Set email/password or a manual cookie."
     )
 

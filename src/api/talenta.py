@@ -442,21 +442,15 @@ def fetch_cookies(email: str, password: str) -> str:
             'user[password]': password,
         }
 
+        # Minimal headers only. The full browser-like header set (Sec-Fetch-*,
+        # Origin, Accept-Encoding: br, ...) gets flagged by Mekari's WAF and
+        # returns a 200 challenge page instead of the 302 success redirect.
+        # A plain User-Agent reliably logs in.
         login_response = session.post(
             login_page_url,
             data=login_data,
             headers={
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Accept-Language': 'en-US,en;q=0.9',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-                'Referer': login_page_url,
-                'Origin': 'https://account.mekari.com',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'same-origin',
-                'Sec-Fetch-User': '?1',
-                'Upgrade-Insecure-Requests': '1',
             },
             allow_redirects=False,
             timeout=30
@@ -478,16 +472,7 @@ def fetch_cookies(email: str, password: str) -> str:
         auth_response = session.get(
             auth_url,
             headers={
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Accept-Language': 'en-US,en;q=0.9',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-                'Referer': login_page_url,
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'same-origin',
-                'Sec-Fetch-User': '?1',
-                'Upgrade-Insecure-Requests': '1',
             },
             allow_redirects=False,
             timeout=30
@@ -508,15 +493,7 @@ def fetch_cookies(email: str, password: str) -> str:
         final_response = session.get(
             location_header,
             headers={
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
-                'Accept-Encoding': 'gzip, deflate, br',
-                'Accept-Language': 'en-US,en;q=0.9',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'cross-site',
-                'Sec-Fetch-User': '?1',
-                'Upgrade-Insecure-Requests': '1',
             },
             allow_redirects=False,
             timeout=30
@@ -645,11 +622,14 @@ def get_schedule(start_date: Optional[str] = None, cookies: Optional[str] = None
         Dict with schedule data or None if request fails.
     """
     creds = _resolve_creds(account)
+    has_manual_bearer = bool(creds['bearer_token'])
 
-    # For a real account, always use its own organisation_user_id (auto-detected
-    # from its login) rather than whatever was typed/copied, so one account never
-    # reads another's schedule. Works even if the stored id was blank or wrong.
-    if account:
+    # For a real account, use its own organisation_user_id (auto-detected from its
+    # login) rather than whatever was typed/copied, so one account never reads
+    # another's schedule. Skip this when a manual bearer token is set — detection
+    # needs a login, which the manual bearer exists precisely to avoid; the stored
+    # org_user_id is trusted instead.
+    if account and not has_manual_bearer:
         detected = _resolve_org_user_id(account, creds)
         if detected:
             creds['org_user_id'] = detected
@@ -681,21 +661,23 @@ def get_schedule(start_date: Optional[str] = None, cookies: Optional[str] = None
         if entry and entry['exp'] > time.time():
             return entry['data']
 
-    # Method 1: Try automatic Bearer token extraction from session
-    bearer_token = _get_bearer_token_from_session(account=account)
-    if bearer_token:
+    # Preferred: a manually-provided bearer token (grabbed from the browser),
+    # which skips the login flow entirely — no email/password, no rate-limit.
+    if has_manual_bearer:
         result = _get_schedule_with_bearer(
-            start_date, bearer_token, creds['org_id'], creds['org_user_id']
+            start_date, creds['bearer_token'], creds['org_id'], creds['org_user_id']
         )
         if result:
             with _cache_lock:
                 _SCHEDULE_CACHE[cache_key] = {'data': result, 'exp': time.time() + _SCHEDULE_TTL}
             return result
+        logger.warning("Manual bearer token did not work (expired?); falling back to login.")
 
-    # Method 2: Fallback to manual Bearer token from config/account
-    if creds['bearer_token']:
+    # Method 1: Try automatic Bearer token extraction from session
+    bearer_token = _get_bearer_token_from_session(account=account)
+    if bearer_token:
         result = _get_schedule_with_bearer(
-            start_date, creds['bearer_token'], creds['org_id'], creds['org_user_id']
+            start_date, bearer_token, creds['org_id'], creds['org_user_id']
         )
         if result:
             with _cache_lock:
@@ -799,18 +781,21 @@ def _get_bearer_token_from_session(cookies: Optional[str] = None,
 
         session = requests.Session()
 
-        # Browser-like headers are required: without them the Talenta SSO
-        # callback is blocked by the CDN/WAF (HTTP 403) and no _session_token
-        # cookie is ever set.
+        # account.mekari.com requests use a bare User-Agent only: adding Accept /
+        # Accept-Language gets flagged by Mekari's WAF, which returns a challenge
+        # page (no authenticity token, 200 instead of 302). The hr.talenta.co SSO
+        # callback (step 4) still needs the fuller browser headers to avoid a 403.
+        UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36'
+        ua_only = {'User-Agent': UA}
         browser_headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+            'User-Agent': UA,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
         }
 
         # Step 1: Get login page and extract authenticity token
         login_url = 'https://account.mekari.com/users/sign_in?app_referer=Talenta'
-        response = session.get(login_url, headers=browser_headers, timeout=30)
+        response = session.get(login_url, headers=ua_only, timeout=30)
 
         match = re.search(r'name="authenticity_token" value="([^"]+)"', response.text)
         if not match:
@@ -828,8 +813,11 @@ def _get_bearer_token_from_session(cookies: Optional[str] = None,
             'user[password]': PASSWORD,
         }
 
-        response = session.post(login_url, data=login_data, headers=browser_headers,
-                                allow_redirects=False, timeout=30)
+        # Login POST — bare UA (full header set is flagged by the WAF).
+        response = session.post(
+            login_url, data=login_data, headers=ua_only,
+            allow_redirects=False, timeout=30,
+        )
 
         if response.status_code != 302:
             logger.debug("Login failed during Bearer token extraction")
@@ -837,7 +825,7 @@ def _get_bearer_token_from_session(cookies: Optional[str] = None,
 
         # Step 3: Follow OAuth flow
         auth_url = 'https://account.mekari.com/auth?client_id=TAL-73645&response_type=code&scope=sso:profile'
-        response = session.get(auth_url, headers=browser_headers, allow_redirects=False, timeout=30)
+        response = session.get(auth_url, headers=ua_only, allow_redirects=False, timeout=30)
 
         redirect_url = response.headers.get('location', '')
         if not redirect_url:
